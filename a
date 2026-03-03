@@ -1,0 +1,525 @@
+/**
+ * GAS Backend for Sales Analysis App
+ * 【最終修正版】エラー回避・高耐久バージョン
+ */
+
+const CACHE_TTL = 600; // キャッシュ有効期限（10分間）
+
+// ==========================================
+// 1. 設定・権限確認
+// ==========================================
+
+function getSpreadsheetId() {
+  return PropertiesService.getScriptProperties().getProperty('SPREADSHEET_ID');
+}
+
+function getGeminiModel() {
+  return PropertiesService.getScriptProperties().getProperty('GEMINI_MODEL') || 'gemini-2.0-flash';
+}
+
+function getApiKey() {
+  return PropertiesService.getScriptProperties().getProperty('GEMINI_API_KEY');
+}
+
+function getClientFolderId() {
+  return PropertiesService.getScriptProperties().getProperty('CLIENT_FOLDER_ID');
+}
+
+/**
+ * 初期設定確認＆権限更新用関数
+ * エディタでこの関数を選択し「実行」してください。
+ */
+function checkSetup() {
+  console.log("=== セットアップ確認開始 ===");
+  try {
+    const spreadsheetId = getSpreadsheetId();
+    if (!spreadsheetId) {
+      console.warn("警告: SPREADSHEET_IDが設定されていません。");
+      return;
+    }
+    SpreadsheetApp.openById(spreadsheetId);
+    console.log("スプレッドシート接続: OK");
+    console.log("=== 確認完了: Webアプリのデプロイを更新してください ===");
+  } catch (e) {
+    console.error("エラー発生: " + e.toString());
+  }
+}
+
+// ==========================================
+// 2. Webアプリ基本機能
+// ==========================================
+
+function doGet() {
+  return HtmlService.createTemplateFromFile('index')
+    .evaluate()
+    .setTitle('ハウスメーカー商談分析システム')
+    .addMetaTag('viewport', 'width=device-width, initial-scale=1');
+}
+
+function receiveChunk(uuid, chunk, index, total) {
+  try {
+    const cache = CacheService.getScriptCache();
+    cache.put(`${uuid}_${index}`, chunk, CACHE_TTL);
+    return true;
+  } catch (e) {
+    console.error(`Chunk Receive Error: ${e.message}`);
+    throw new Error("データ受信エラー");
+  }
+}
+
+// ==========================================
+// 3. 分析ロジック
+// ==========================================
+
+function analyzeNegotiationWithChunks(uuid, params) {
+  try {
+    const cache = CacheService.getScriptCache();
+    let fullTranscript = "";
+    let i = 0;
+    while (true) {
+      const chunk = cache.get(`${uuid}_${i}`);
+      if (chunk === null) break;
+      fullTranscript += chunk;
+      cache.remove(`${uuid}_${i}`);
+      i++;
+    }
+
+    if (!fullTranscript) throw new Error("データが見つかりません。");
+    params.transcript = fullTranscript;
+    return analyzeNegotiation(params);
+  } catch (e) {
+    console.error("Analysis Error: " + e.toString());
+    throw new Error(e.message);
+  }
+}
+
+function analyzeNegotiation(params) {
+  const requirements = getRequirements();
+  const systemPrompt = `
+あなたはハウスメーカーの営業トレーナーです。
+入力された【商談データ】を分析し、JSON形式で返してください。
+必ず日本語のみで回答してください。
+
+【必須評価項目】
+1. 導入の掌握（権威付け）
+2. ビジネスモデルの明示
+3. 情報コントロール
+4. 五感への刺激
+5. 恐怖の活用
+6. エビデンスの提示
+7. 価格の順序（アンカリング）
+8. 資金ネック対策
+9. 土地ネック対策
+10. 時期ネック対策
+11. 競合ネック対策
+12. 人ネック対策
+
+【評価要件】
+${requirements}
+
+【返却形式】
+JSON形式。
+{
+  "scores": [{"item": "項目名", "result": "◯", "point": 10}, ...],
+  "personalityCheck": "具体的アドバイス（500文字程度）",
+  "summary": "商談の客観的要約（500文字程度）",
+  "improvements": ["改善点1", "改善点2"]
+}`;
+
+  const payload = {
+    contents: [{ parts: [{ text: "担当者:" + params.rep.name + "\n経験:" + params.rep.experience + "\n\n商談データ:\n" + params.transcript }] }],
+    systemInstruction: { parts: [{ text: systemPrompt }] },
+    generationConfig: { responseMimeType: "application/json" }
+  };
+
+  const result = callGemini(payload);
+  const analysis = parseAIGeneratedJson(result.candidates[0].content.parts[0].text);
+
+  // 過去データの参照と保存
+  const pastRecords = getPastRecords();
+  const customerRecords = pastRecords.filter(r => r.customerName === params.customerName);
+  const maxScoresMap = {};
+  customerRecords.forEach(record => {
+    try {
+      const scores = JSON.parse(record.scores);
+      scores.forEach(s => {
+        maxScoresMap[s.item] = Math.max(maxScoresMap[s.item] || 0, s.point);
+      });
+    } catch (e) {}
+  });
+
+  analysis.scores = analysis.scores.map(s => ({
+    ...s,
+    prevMaxPoint: maxScoresMap[s.item] || 0
+  }));
+
+  saveToSpreadsheet(params, analysis);
+  return analysis;
+}
+
+// ==========================================
+// 4. お客様シート作成機能（高耐久版）
+// ==========================================
+
+function createCustomerSheetWithChunks(uuid, customerName, summary) {
+  try {
+    const cache = CacheService.getScriptCache();
+    let fullTranscript = "";
+    let i = 0;
+    while (true) {
+      const chunk = cache.get(`${uuid}_${i}`);
+      if (chunk === null) break;
+      fullTranscript += chunk;
+      cache.remove(`${uuid}_${i}`);
+      i++;
+    }
+    if (!fullTranscript) throw new Error("データが見つかりません。");
+    return createCustomerSheet(fullTranscript, customerName, summary);
+  } catch (e) {
+    console.error("Customer Sheet Creation Error: " + e.toString());
+    throw new Error(e.message);
+  }
+}
+
+function createCustomerSheet(transcript, customerName, summary) {
+  try {
+    // Step1: 5ネックを自由記述で詳細分析（JSON制約なし）
+    const fiveNecksText = extractFiveNecksAnalysis(transcript);
+    // Step2: 全項目を構造化抽出（Step1の5ネック分析を活用）
+    const customerData = extractCustomerInfoFromTranscript(transcript, fiveNecksText);
+    const timestamp = Utilities.formatDate(new Date(), "JST", "yyyyMMdd_HHmmss");
+    const fileName = `お客様シート_${customerName || "新規顧客"}_${timestamp}`;
+
+    // スプレッドシートを作成（ルートに配置）
+    const newSs = SpreadsheetApp.create(fileName);
+    const newSsId = newSs.getId();
+
+    // メインスプレッドシートからお客様カードシートをコピー
+    const mainSs = SpreadsheetApp.openById(getSpreadsheetId());
+    const sourceSheet = mainSs.getSheetByName("お客様カード");
+    if (sourceSheet) {
+      sourceSheet.copyTo(newSs).setName("お客様カード");
+      const defaultSheet = newSs.getSheetByName("シート1");
+      if (defaultSheet) newSs.deleteSheet(defaultSheet);
+    }
+
+    // データを転記
+    fillCustomerData(newSsId, customerData, summary, customerName);
+    SpreadsheetApp.flush();
+
+    return { success: true, sheetId: newSsId, sheetUrl: newSs.getUrl(), sheetName: fileName, extractedData: customerData };
+  } catch (e) {
+    console.error("Create Customer Sheet Error: " + e.toString());
+    throw new Error(e.message);
+  }
+}
+
+// ==========================================
+// 5. 補助関数（API呼び出しなど）
+// ==========================================
+
+function callGemini(payload) {
+  const key = getApiKey();
+  const model = getGeminiModel();
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${key}`;
+  const options = {
+    method: 'post', contentType: 'application/json', payload: JSON.stringify(payload), muteHttpExceptions: true
+  };
+
+  for (let i = 0; i < 3; i++) {
+    try {
+      const response = UrlFetchApp.fetch(url, options);
+      if (response.getResponseCode() === 200) return JSON.parse(response.getContentText());
+      Utilities.sleep(1000 * (i + 1));
+    } catch (e) {}
+  }
+  throw new Error("AI API呼び出し失敗");
+}
+
+function parseAIGeneratedJson(text) {
+  try {
+    let cleaned = text.replace(/```json\n?|```/g, "").trim();
+    const startIdx = cleaned.indexOf('{');
+    const endIdx = cleaned.lastIndexOf('}');
+    if (startIdx === -1) throw new Error("JSONなし");
+    return JSON.parse(cleaned.substring(startIdx, endIdx + 1));
+  } catch (e) {
+    console.error("JSON Parse Error: " + text);
+    throw new Error("AI応答の解析に失敗しました");
+  }
+}
+
+function extractFiveNecksAnalysis(transcript) {
+  const systemPrompt = `
+あなたは住宅メーカーの優秀な営業トレーナーです。
+以下の商談文字起こしを読み込み、住宅営業における「5ネック」を詳細に分析してください。
+
+各ネックについて、以下の観点を必ず含めて200文字以上で詳細に記述してください：
+・会話の中で語られた具体的な発言・エピソード
+・その背景にある事情・生活状況・価値観
+・お客様の温度感・感情・懸念の度合い
+・営業担当が次の商談でフォローすべきポイント
+
+【出力形式（プレーンテキスト）】
+■ スケジュールネック
+（いつ建てたいか、時期に関する希望・制約・背景を詳細に記述）
+
+■ 大きさネック
+（希望の広さ・間取りに関する課題・こだわり・理由を詳細に記述）
+
+■ 土地ネック
+（土地に関する課題・状況・背景を詳細に記述）
+
+■ 資金ネック
+（資金・ローンに関する課題・希望・制約を詳細に記述）
+
+■ 人間関係ネック
+（意思決定に関わる人間関係・温度感を詳細に記述）
+
+■ なぜ・動機ネック
+（家を建てたい根本的な理由・動機・背景を詳細に記述）`;
+
+  const payload = {
+    contents: [{ parts: [{ text: "商談文字起こし:\n" + transcript }] }],
+    systemInstruction: { parts: [{ text: systemPrompt }] }
+  };
+  const result = callGemini(payload);
+  return result.candidates[0].content.parts[0].text;
+}
+
+function extractCustomerInfoFromTranscript(transcript, fiveNecksText) {
+  const systemPrompt = `
+あなたは住宅メーカーの優秀な営業アシスタントです。
+【商談文字起こしデータ】を読み込み、以下の【抽出ルール】に従って情報を抽出し、JSON形式で返してください。
+
+【抽出ルール】
+1. 事実データの正確性: basic_info・visit_info・family・plan・land・finance の各フィールドは、文字起こしの中に明確な記載・発言がある情報のみを抽出してください。推測・憶測で補完してはいけません。該当情報がない場合は空文字("")にしてください。
+2. 分析フィールドの記述: five_necks・interview_history・summary は、会話全体の文脈を総合的に読み取り、背景・理由・温度感まで含めて詳細に記述してください。
+3. 不明な項目: 該当する情報がない場合は、必ず空文字("")を返してください。null や "未確認" は使用しないこと。
+4. 数値フィールド（age, adults, kids, annual_income, years_of_service, total_budget_min, total_budget_max, own_funds, support_funds）は単位なしの数字のみで返してください。例：年収600万円 → "600"、年齢39歳 → "39"、大人2名 → 2
+5. 土地の有無: 土地を所有・確保している場合は has_land を true、そうでない場合は false。
+6. 複数回商談: 商談が複数回ある場合、interview_history に「【日付】内容」の形式で日付ごとに分けて記載。
+7. summary: 面談全体のサマリーと、次のアクション・攻略ポイントを含む営業所感を記載。最低でも200文字以上で詳細に記述すること。
+
+【各フィールドの詳細説明】
+
+■ basic_info（基本情報）
+- furigana: 氏名のフリガナ（カタカナ）
+- age: 年齢（数字のみ。例: "39"）
+- sex: 性別（"男性" または "女性"）
+- tel_mobile: 携帯電話番号
+- tel_home: 自宅・固定電話番号
+- address: 現在の住所
+- email: メールアドレス
+- line_registered: LINE登録済みならtrue、そうでなければfalse（boolean型）
+- current_housing: 現在の住居形態（例: "賃貸アパート"、"持ち家（戸建て）"、"マンション"）
+- rent: 現在の家賃または住宅ローン月額（例: "8万円"）
+- workplace: 勤務先・会社名または職種（例: "会社員"、"〇〇株式会社"）
+- years_of_service: 勤続年数（数字のみ。例: "5"）
+- annual_income: 年収（万円単位の数字のみ。例: "600"）
+- position: 役職（例: "課長"、"一般社員"）
+
+■ visit_info（来場情報）
+- date: 来場日（YYYY/MM/DD形式。例: "2025/01/15"）
+- location: 来場場所（例: "展示場"、"モデルハウス"）
+- adults: 大人の来場人数（数値。例: 2）
+- kids: 子供の来場人数（数値。例: 1）
+- competitors: 検討している他社名（例: "積水ハウス、タマホーム"。なければ空文字）
+
+■ family（家族構成）※本人含め来場した・または言及された家族全員を列挙
+- relation: 続柄（例: "本人"、"妻"、"長男"、"母"）
+- age: 年齢（数字のみ。例: "35"）
+- note: 特記事項（例: "来場あり"、"同居予定"）
+
+■ plan（建築計画）
+- motivation: 家を建てたいと思ったきっかけ・理由（できるだけ具体的に）
+- type: 希望する住宅タイプ（例: "注文住宅"、"平屋"、"2階建て"、"企画住宅"）
+- area_tsubo: 希望面積・坪数（例: "30坪程度"）
+- timing: 希望する建築・入居時期（例: "2025年中"、"来年春"、"急ぎではない"）
+- layout_1f: 1階に希望する部屋・設備・仕様（例: "LDK、主寝室、ガレージ"）
+- layout_2f: 2階に希望する部屋・設備（平屋の場合は "なし（平屋）"）
+
+■ land（土地情報）
+- has_land: 土地を既に所有・確保している場合はtrue、土地を探している場合はfalse（boolean型）
+- area_or_address: 土地の住所または希望エリア（例: "〇〇市△△町"、"現在地での建て替え"）
+- budget: 土地購入の予算（万円単位の数字のみ。例: "1500"）
+- desired_tsubo: 希望する土地の広さ（例: "40坪以上"）
+
+■ finance（資金計画）
+- total_budget_min: 建物総予算の下限（万円単位の数字のみ。例: "2500"）
+- total_budget_max: 建物総予算の上限（万円単位の数字のみ。例: "3000"）
+- own_funds: 自己資金・頭金（万円単位の数字のみ。例: "500"）
+- support_funds: 親・祖父母などからの援助金・贈与（万円単位の数字のみ。例: "200"）
+
+■ five_necks（住宅営業における5つの課題ネック）※各項目、最低でも100文字以上で詳細に記述すること。会話の背景・理由・温度感まで含めて記載する。
+- schedule: スケジュールネック（いつ建てたいか、時期に関する希望・制約・背景。例: "子供の入学前に入居希望"、"急ぎではない"）
+- size: 大きさネック（希望の広さ・間取りに関する課題・こだわり・理由。例: "平屋で3部屋、ガレージ付き"）
+- land: 土地ネック（土地に関する課題・状況・背景。例: "土地を探し中、〇〇エリア希望"、"現在地での建て替えを検討"）
+- finance: 資金ネック（資金・ローンに関する課題・希望・制約。例: "頭金なし、月々4万円台のフルローン希望"）
+- relationships: 人間関係ネック（意思決定に関わる人間関係・温度感。例: "親の同意が必要"、"夫婦で意見が合っていない"）
+- motivation: なぜ・動機ネック（家を建てたい根本的な理由・動機・背景。例: "現在の家が寒いため"、"子供の教育環境を整えたい"）
+
+■ interview_history（面談履歴）※最低でも100文字以上で詳細に記述すること。各回の主要な話題・お客様の反応・決定事項・次回アクションまで含めて記載する。
+複数回商談がある場合は「【日付】面談内容の要点」形式で日付ごとに分けて記載。
+例: "【2025/01/15】初回来場。展示場にてヒアリング。平屋に興味あり。\n【2025/02/01】2回目来場。資金計画を詳細確認。月々の支払い希望を確認。"
+
+■ summary（要約）※最低でも200文字以上で詳細に記述すること。
+面談内容の全体サマリー・現状・課題と、次のアクション・攻略ポイントを含む営業所感を記載。
+
+出力JSON（必ずこの形式で返すこと）:
+{
+  "basic_info": { "furigana": "", "age": "", "sex": "", "tel_mobile": "", "tel_home": "", "address": "", "email": "", "line_registered": false, "current_housing": "", "rent": "", "workplace": "", "years_of_service": "", "annual_income": "", "position": "" },
+  "visit_info": { "date": "", "location": "", "adults": 0, "kids": 0, "competitors": "" },
+  "family": [ { "relation": "", "age": "", "note": "" } ],
+  "plan": { "motivation": "", "type": "", "area_tsubo": "", "timing": "", "layout_1f": "", "layout_2f": "" },
+  "land": { "has_land": false, "area_or_address": "", "budget": "", "desired_tsubo": "" },
+  "finance": { "total_budget_min": "", "total_budget_max": "", "own_funds": "", "support_funds": "" },
+  "five_necks": { "schedule": "", "size": "", "land": "", "finance": "", "relationships": "", "motivation": "" },
+  "interview_history": "",
+  "summary": ""
+}`;
+  const fiveNecksSection = fiveNecksText
+    ? "\n\n【5ネック事前分析（この内容をそのままfive_necksの各フィールドに整理して転記してください）】\n" + fiveNecksText
+    : "";
+
+  const payload = {
+    contents: [{ parts: [{ text: "文字起こし:\n" + transcript + fiveNecksSection }] }],
+    systemInstruction: { parts: [{ text: systemPrompt }] },
+    generationConfig: { responseMimeType: "application/json" }
+  };
+  const result = callGemini(payload);
+  return parseAIGeneratedJson(result.candidates[0].content.parts[0].text);
+}
+
+function fillCustomerData(spreadsheetId, customerData, summary, customerName) {
+  try {
+    const ss = SpreadsheetApp.openById(spreadsheetId);
+    const sheet = ss.getSheets()[0];
+    const isValid = (v) => v !== null && v !== undefined && v !== "";
+
+    // 基本情報
+    const bi = customerData.basic_info || {};
+    if (isValid(bi.furigana)) sheet.getRange("E3").setValue(bi.furigana);
+    if (isValid(customerName)) sheet.getRange("E4").setValue(customerName);
+    if (isValid(bi.age)) sheet.getRange("P3").setValue(bi.age);
+    if (isValid(bi.sex)) sheet.getRange("V3").setValue(bi.sex);
+    if (isValid(bi.tel_mobile)) sheet.getRange("Q4").setValue(bi.tel_mobile);
+    if (isValid(bi.tel_home)) sheet.getRange("Q5").setValue(bi.tel_home);
+    if (isValid(bi.email)) sheet.getRange("S6").setValue(bi.email);
+    if (bi.line_registered) sheet.getRange("S7").setValue("有");
+    if (isValid(bi.address)) sheet.getRange("B7").setValue(bi.address);
+    if (isValid(bi.current_housing)) sheet.getRange("S8").setValue(bi.current_housing);
+    if (isValid(bi.rent)) sheet.getRange("S9").setValue(bi.rent);
+    if (isValid(bi.workplace)) sheet.getRange("F10").setValue(bi.workplace);
+    if (isValid(bi.years_of_service)) sheet.getRange("Q10").setValue(bi.years_of_service);
+    if (isValid(bi.annual_income)) sheet.getRange("Q11").setValue(bi.annual_income);
+    if (isValid(bi.position)) sheet.getRange("Q12").setValue(bi.position);
+
+    // 来場情報
+    const vi = customerData.visit_info || {};
+    if (isValid(vi.date)) sheet.getRange("E15").setValue(vi.date);
+    if (isValid(vi.location)) sheet.getRange("E16").setValue(vi.location);
+    if (vi.adults) sheet.getRange("S16").setValue(vi.adults);
+    if (vi.kids) sheet.getRange("W16").setValue(vi.kids);
+    if (isValid(vi.competitors)) sheet.getRange("N18").setValue(vi.competitors);
+
+    // 家族構成（最大7名）
+    const family = customerData.family || [];
+    ["21","22","23","24","25","26","27"].forEach((row, idx) => {
+      const member = family[idx];
+      if (!member) return;
+      if (isValid(member.relation)) sheet.getRange(`B${row}`).setValue(member.relation);
+      if (isValid(member.age)) sheet.getRange(`F${row}`).setValue(member.age);
+      if (isValid(member.note)) sheet.getRange(`H${row}`).setValue(member.note);
+    });
+
+    // 建築計画
+    const plan = customerData.plan || {};
+    if (isValid(plan.motivation)) sheet.getRange("E29").setValue(plan.motivation);
+    if (isValid(plan.type)) sheet.getRange("M29").setValue(plan.type);
+    if (isValid(plan.area_tsubo)) sheet.getRange("M30").setValue(plan.area_tsubo);
+    if (isValid(plan.timing)) sheet.getRange("U29").setValue(plan.timing);
+    if (isValid(plan.layout_1f)) sheet.getRange("H31").setValue(plan.layout_1f);
+    if (isValid(plan.layout_2f)) sheet.getRange("H32").setValue(plan.layout_2f);
+
+    // 土地情報
+    const land = customerData.land || {};
+    const hasLand = land.has_land === true || land.has_land === "true";
+    if (hasLand) {
+      sheet.getRange("D34").setValue("✔");
+    } else {
+      sheet.getRange("D36").setValue("✔");
+    }
+    if (isValid(land.area_or_address)) sheet.getRange("E35").setValue(land.area_or_address);
+    if (isValid(land.budget)) sheet.getRange("M37").setValue(land.budget);
+    if (isValid(land.desired_tsubo)) sheet.getRange("R37").setValue(land.desired_tsubo);
+
+    // 資金計画
+    const finance = customerData.finance || {};
+    if (isValid(finance.total_budget_min)) sheet.getRange("B40").setValue(finance.total_budget_min);
+    if (isValid(finance.total_budget_max)) sheet.getRange("G40").setValue(finance.total_budget_max);
+    if (isValid(finance.own_funds)) sheet.getRange("M40").setValue(finance.own_funds);
+    if (isValid(finance.support_funds)) sheet.getRange("T40").setValue(finance.support_funds);
+
+    // 要約（画面から渡されたsummaryを優先、なければAI抽出分を使用）
+    const summaryText = isValid(summary) ? summary : (customerData.summary || "");
+    if (isValid(summaryText)) sheet.getRange("B42").setValue(summaryText);
+
+    // 5ネック（課題・条件）
+    const fn = customerData.five_necks || {};
+    if (isValid(fn.schedule)) sheet.getRange("AF47").setValue(fn.schedule);
+    if (isValid(fn.size)) sheet.getRange("AU47").setValue(fn.size);
+    if (isValid(fn.land)) sheet.getRange("AF50").setValue(fn.land);
+    if (isValid(fn.finance)) sheet.getRange("AU50").setValue(fn.finance);
+    if (isValid(fn.relationships)) sheet.getRange("AF53").setValue(fn.relationships);
+    if (isValid(fn.motivation)) sheet.getRange("AU53").setValue(fn.motivation);
+
+    // 面談履歴
+    if (isValid(customerData.interview_history)) sheet.getRange("B56").setValue(customerData.interview_history);
+
+    SpreadsheetApp.flush();
+  } catch (e) {
+    console.error("Fill Data Error: " + e.toString());
+  }
+}
+
+function getInitialData() {
+  const ss = SpreadsheetApp.openById(getSpreadsheetId());
+  const sheet = ss.getSheetByName('従業員情報');
+  const values = sheet.getDataRange().getValues();
+  return { employees: values.slice(1).map(row => ({ name: row[0], experience: row[3] })).filter(e => e.name) };
+}
+
+function getPastRecords() {
+  const ss = SpreadsheetApp.openById(getSpreadsheetId());
+  const sheet = ss.getSheetByName('案件情報');
+  if (!sheet) return [];
+  const data = sheet.getDataRange().getValues();
+  return data.slice(1).reverse().map(row => ({
+    date: row[0] instanceof Date ? Utilities.formatDate(row[0], "JST", "yyyy/MM/dd HH:mm") : row[0],
+    repName: row[1],
+    customerName: row[2],
+    salesCount: row[3],
+    summary: row[5],
+    scores: row[6],
+    personalityCheck: row[7]
+  }));
+}
+
+function getRequirements() {
+  const ss = SpreadsheetApp.openById(getSpreadsheetId());
+  return ss.getSheetByName('要件').getRange('B2').getValue() || "";
+}
+
+function saveToSpreadsheet(params, analysis) {
+  const ss = SpreadsheetApp.openById(getSpreadsheetId());
+  const sheet = ss.getSheetByName('案件情報');
+  sheet.appendRow([new Date(), params.rep.name, params.customerName, params.salesCount, "", analysis.summary, JSON.stringify(analysis.scores), analysis.personalityCheck]);
+}
+
+function askChat(history, question, analysisResult) {
+  const systemPrompt = `要約:${analysisResult.summary} に基づき回答。Markdown禁止。`;
+  const contents = [{ role: 'user', parts: [{ text: question }] }];
+  const result = callGemini({ contents, systemInstruction: { parts: [{ text: systemPrompt }] } });
+  return result.candidates[0].content.parts[0].text;
+}
